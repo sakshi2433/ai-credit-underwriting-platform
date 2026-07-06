@@ -39,19 +39,37 @@ This project replicates that full pipeline end-to-end.
 
 ---
 
-## Architecture
-Applicant → NGINX → FastAPI → Rule Engine
-↓ PASS
-ML Pipeline (LightGBM + SHAP)
-↓
-LOW risk → Auto approve
-MEDIUM risk → Manual review queue
-HIGH risk → Decline
-↓
-Audit log → PostgreSQL
-↓
-Drift monitor (weekly Evidently AI report)
+## System Architecture
 
+```mermaid
+flowchart TD
+
+A[Applicant] --> B[JWT Authentication]
+B --> C[NGINX]
+C --> D[FastAPI]
+
+D --> E[Rule Engine]
+
+E -->|Pass| F[Feature Pipeline]
+E -->|Fail| X[Reject]
+
+F --> G[LightGBM Risk Model]
+G --> H[SHAP Explainability]
+
+H --> I{Risk Level}
+
+I -->|Low| J[Auto Approve]
+I -->|Medium| K[Manual Review]
+I -->|High| L[Reject]
+
+J --> M[Audit Log]
+K --> M
+L --> M
+
+M --> N[(PostgreSQL)]
+
+N --> O[Evidently AI Drift Monitoring]
+```
 ---
 
 ## Tech stack
@@ -68,28 +86,38 @@ Drift monitor (weekly Evidently AI report)
 
 ---
 
-## Project structure
+## Project Structure
+
+```text
 ai-credit-underwriting-platform/
+│
 ├── data/
-│   └── generate.py          # Synthetic data — 10k applicants, 3 personas
+│   └── generate.py
+│
 ├── models/
-│   ├── features.py          # sklearn Pipeline — 8 engineered features
-│   ├── train.py             # LightGBM + SMOTE + fairlearn + Optuna + MLflow
-│   └── explain.py           # SHAP waterfall + loan officer report
+│   ├── features.py
+│   ├── train.py
+│   └── explain.py
+│
 ├── rules/
-│   └── engine.py            # 11 deterministic rules, fail-fast
+│   └── engine.py
+│
 ├── api/
-│   ├── auth.py              # JWT + 4-role RBAC
-│   ├── schemas.py           # Pydantic v2 request/response models
-│   ├── main.py              # FastAPI — 8 endpoints
-│   ├── audit.py             # Immutable append-only audit log
-│   └── review.py            # Manual review queue + SLA monitor
+│   ├── auth.py
+│   ├── schemas.py
+│   ├── main.py
+│   ├── audit.py
+│   └── review.py
+│
 ├── db/
-│   └── models.py            # SQLAlchemy — 9 tables
+│   └── models.py
+│
 ├── monitoring/
-│   └── drift.py             # PSI + Evidently AI + retrain workflow
+│   └── drift.py
+│
 ├── dashboard/
-│   └── app.py               # Streamlit — 4 tabs, role-based visibility
+│   └── app.py
+│
 ├── deployment/
 │   ├── Dockerfile
 │   ├── Dockerfile.dashboard
@@ -97,8 +125,13 @@ ai-credit-underwriting-platform/
 │   ├── nginx.conf
 │   ├── proxy_params.conf
 │   └── init_db.sql
-└── requirements.txt
-
+│
+├── tests/
+│
+├── requirements.txt
+├── README.md
+└── .gitignore
+```
 ---
 
 ## Quickstart (local)
