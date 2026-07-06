@@ -1,0 +1,54 @@
+# .dockerignore — files excluded from the Docker build context
+# Smaller context = faster builds and smaller layers.
+
+# Version control
+.git
+.gitignore
+
+# Python cache
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+venv/
+env/
+.env/
+
+# Secrets — never bake into the image
+.env
+*.env
+secrets/
+
+# Large runtime outputs — mounted as volumes instead
+data/applicants.csv
+data/explanations/
+monitoring/reports/
+
+# Model binaries — loaded from a mounted volume or artifact store
+# Comment this out if you want to bake the model into the image
+models/*.pkl
+models/*.json
+
+# Development tools
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Editor
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docs and notebooks (not needed in production image)
+*.ipynb
+notebooks/
+docs/

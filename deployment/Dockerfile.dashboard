@@ -1,0 +1,48 @@
+# deployment/Dockerfile.dashboard
+# Lightweight Streamlit image.
+# Does NOT include LightGBM, SHAP, fairlearn, or Evidently —
+# the dashboard only makes HTTP calls to the API, it never
+# runs ML code directly. Result: ~280MB image vs ~900MB for the API image.
+
+FROM python:3.11-slim
+
+# curl for the health check
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Install only dashboard dependencies
+COPY deployment/requirements.dashboard.txt requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Non-root user — same pattern as the API image
+RUN groupadd --gid 1000 appgroup \
+    && useradd --uid 1000 --gid appgroup \
+       --no-create-home --shell /bin/false appuser
+
+# Copy full source so dashboard can import shared schemas if needed
+COPY --chown=appuser:appgroup . .
+
+USER appuser
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app \
+    API_BASE_URL=http://api:8000
+
+EXPOSE 8501
+
+HEALTHCHECK \
+    --interval=30s \
+    --timeout=10s \
+    --start-period=20s \
+    --retries=3 \
+    CMD curl --fail --silent http://localhost:8501/_stcore/health || exit 1
+
+CMD ["streamlit", "run", "dashboard/app.py", \
+     "--server.port=8501", \
+     "--server.address=0.0.0.0", \
+     "--server.headless=true", \
+     "--browser.gatherUsageStats=false"]

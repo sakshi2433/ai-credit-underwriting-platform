@@ -1,0 +1,11 @@
+# deployment/requirements.dashboard.txt
+# Minimal dependencies for the Streamlit dashboard image.
+# Excludes all ML training/inference packages — those live in the API image.
+
+streamlit>=1.32.0
+plotly>=5.20.0
+pandas>=2.0.0
+numpy>=1.26.0
+requests>=2.31.0
+pydantic>=2.0.0
+python-dotenv>=1.0.0

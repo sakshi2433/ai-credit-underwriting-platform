@@ -1,0 +1,303 @@
+# deployment/docker-compose.yml
+# Full local stack: FastAPI + PostgreSQL + Redis + NGINX + MLflow
+#
+# Services:
+#   db        — PostgreSQL 15 (primary data store)
+#   redis     — Redis 7 (JWT blacklist, rate limiting, caching)
+#   api       — FastAPI application (2 uvicorn workers)
+#   mlflow    — MLflow tracking server (experiment management)
+#   nginx     — Reverse proxy + SSL termination + rate limiting
+#   dashboard — Streamlit UI
+#
+# Start everything:     docker compose up -d
+# Rebuild after change: docker compose up -d --build api
+# View logs:            docker compose logs -f api
+# Tear down + wipe DB:  docker compose down -v
+#
+# Port map (host → container):
+#   80   → nginx (public entry point — all traffic goes here)
+#   5432 → db    (direct DB access for dev/migrations — remove in prod)
+#   6379 → redis (direct access for dev — remove in prod)
+#   5000 → mlflow UI
+#   8501 → dashboard (direct access; also proxied via nginx at /dashboard)
+
+version: "3.9"
+
+# ── Shared network ────────────────────────────────────────────────────────────
+# All services on one internal network. Only NGINX is exposed to the host
+# on port 80. Other services communicate by service name (e.g. "db", "redis").
+# This is the correct production pattern — never expose DB or Redis directly.
+
+networks:
+  credit_net:
+    driver: bridge
+
+
+# ── Named volumes ─────────────────────────────────────────────────────────────
+# Named volumes persist across `docker compose down` (unlike anonymous volumes).
+# `docker compose down -v` removes them — use only when you want a clean slate.
+
+volumes:
+  postgres_data:      # PostgreSQL data files
+  redis_data:         # Redis AOF persistence
+  mlflow_data:        # MLflow artifact store
+  model_artifacts:    # Trained model .pkl files (shared between api + dashboard)
+  monitoring_reports: # Evidently HTML reports
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SERVICES
+# ══════════════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    container_name: credit_db
+
+    environment:
+      POSTGRES_DB:       credit_underwriting
+      POSTGRES_USER:     credit_user
+      POSTGRES_PASSWORD: credit_pass   # override with secrets in production
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Init script: creates tables and applies audit log trigger on first start.
+      # Only runs when the data directory is empty (i.e. first boot).
+      - ./init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+
+    networks:
+      - credit_net
+
+    ports:
+      - "5432:5432"   # dev only — remove in production
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U credit_user -d credit_underwriting"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+    restart: unless-stopped
+
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  # Used for:
+  #   - JWT blacklist (token revocation on logout)
+  #   - API rate limiting (nginx lua or fastapi-limiter)
+  #   - Short-lived score caching (same applicant scored twice in 60s)
+  #
+  # Why Redis over in-memory dict?
+  #   In-memory dicts are lost on restart and not shared across workers.
+  #   Redis persists across restarts (AOF mode) and is visible to all
+  #   uvicorn workers simultaneously.
+
+  redis:
+    image: redis:7-alpine
+    container_name: credit_redis
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+
+    # appendonly yes: write-ahead log for durability
+    # appendfsync everysec: flush to disk every second (balance of speed/safety)
+    # maxmemory 256mb: cap memory usage
+    # allkeys-lru: evict least-recently-used keys when memory cap is hit
+
+    volumes:
+      - redis_data:/data
+
+    networks:
+      - credit_net
+
+    ports:
+      - "6379:6379"   # dev only
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+    restart: unless-stopped
+
+
+  # ── FastAPI application ─────────────────────────────────────────────────────
+  api:
+    build:
+      context: ..               # root of the project (one level up from deployment/)
+      dockerfile: deployment/Dockerfile
+      target: runtime           # use the runtime stage of the multi-stage build
+
+    container_name: credit_api
+    image: credit_underwriting_api:latest
+
+    environment:
+      DATABASE_URL:      postgresql://credit_user:credit_pass@db:5432/credit_underwriting
+      REDIS_URL:         redis://redis:6379/0
+      JWT_SECRET_KEY:    change-me-in-production   # override via .env or secrets
+      JWT_EXPIRE_MINUTES: "60"
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      PORT:              "8000"
+      WORKERS:           "2"
+      LOG_LEVEL:         "info"
+
+    volumes:
+      # Mount model artifacts — decoupled from the image so you can swap models
+      # without rebuilding. In production: pull from S3 or MLflow artifact store.
+      - model_artifacts:/app/models
+      - monitoring_reports:/app/monitoring/reports
+      # Mount data directory for background SHAP dataset
+      # In production: remove this and load from a feature store
+      - ../data:/app/data:ro
+
+    networks:
+      - credit_net
+
+    # No ports exposed to host — all traffic comes through NGINX
+    expose:
+      - "8000"
+
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 45s    # LightGBM + SHAP startup takes ~30s
+      retries: 3
+
+    restart: unless-stopped
+
+    # Resource limits — prevent one ML inference spike from starving other services
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+
+  # ── MLflow tracking server ──────────────────────────────────────────────────
+  # Stores experiment runs, hyperparameters, metrics, and model artifacts.
+  # Accessible at http://localhost:5000 for local dev.
+  # In production: point --backend-store-uri at a persistent PostgreSQL DB.
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.12.1
+    container_name: credit_mlflow
+    command: >
+      mlflow server
+      --backend-store-uri sqlite:///mlflow/mlflow.db
+      --default-artifact-root /mlflow/artifacts
+      --host 0.0.0.0
+      --port 5000
+
+    # sqlite for simplicity — swap for PostgreSQL in production:
+    # --backend-store-uri postgresql://credit_user:credit_pass@db:5432/mlflow
+
+    volumes:
+      - mlflow_data:/mlflow
+
+    networks:
+      - credit_net
+
+    ports:
+      - "5000:5000"
+
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+
+    restart: unless-stopped
+
+
+  # ── Streamlit dashboard ─────────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile.dashboard   # separate lightweight image
+
+    container_name: credit_dashboard
+    image: credit_underwriting_dashboard:latest
+
+    environment:
+      API_BASE_URL: http://api:8000    # internal service name, not localhost
+
+    volumes:
+      - model_artifacts:/app/models:ro
+      - monitoring_reports:/app/monitoring/reports:ro
+
+    networks:
+      - credit_net
+
+    expose:
+      - "8501"
+
+    depends_on:
+      api:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+
+    restart: unless-stopped
+
+
+  # ── NGINX reverse proxy ─────────────────────────────────────────────────────
+  # Single public entry point. All external traffic hits port 80 here.
+  # Responsibilities:
+  #   - Route /api/* → FastAPI
+  #   - Route /dashboard/* → Streamlit
+  #   - Route /mlflow/* → MLflow UI (internal team only)
+  #   - Rate limiting (10 req/s per IP on /api/score)
+  #   - Request buffering and timeout enforcement
+  #   - Access logging in combined format
+  #
+  # SSL termination: add certbot sidecar + Let's Encrypt for production HTTPS.
+  # The nginx.conf in the next file handles all routing rules.
+
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: credit_nginx
+
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+
+    networks:
+      - credit_net
+
+    ports:
+      - "80:80"
+
+    depends_on:
+      api:
+        condition: service_healthy
+      dashboard:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+    restart: unless-stopped
